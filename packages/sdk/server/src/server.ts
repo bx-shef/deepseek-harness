@@ -151,6 +151,8 @@ export class HarnessSdkJsonRpcServer {
   private authFiber: { dispose(): Promise<void> } | undefined
   private readonly sessions = new Map<string, SessionRecord>()
   private readonly sessionCreations = new Map<string, Promise<SessionRecord>>()
+  private readonly sessionReleases = new Map<string, Promise<Record<string, never>>>()
+  private readonly sessionOperations = new Map<string, number>()
   private readonly commandTasks = new Set<Promise<CommandExecution | undefined>>()
   private readonly queryInvocation = new AsyncLocalStorage<QueryActivity>()
   private readonly queryActivities = new Set<QueryActivity>()
@@ -204,6 +206,7 @@ export class HarnessSdkJsonRpcServer {
       // Startup delivery must wait for the SDK model route and output limit.
       await this.initialization.promise
       if (this.shuttingDown) throw new Error('SDK server is shutting down')
+      if (this.sessionReleases.has(sessionId)) throw new Error('SDK session is closing')
       const existing = this.sessions.get(sessionId)
       const pending = this.sessionCreations.get(sessionId)
       if (existing !== undefined) {
@@ -598,6 +601,7 @@ export class HarnessSdkJsonRpcServer {
     this.lifetime.abort(new Error('SDK server is shutting down'))
     this.userQuestions.close()
     this.initialization.resolve()
+    await Promise.allSettled([...this.sessionReleases.values()])
     const pendingCreations = [...this.sessionCreations.values()]
     await Promise.allSettled(pendingCreations)
     await Promise.allSettled([...this.commandTasks])
@@ -638,6 +642,57 @@ export class HarnessSdkJsonRpcServer {
   }
 
   /**
+   * Release one idle SDK-owned session without deleting its durable history.
+   * @param sessionId - the session to release; an unknown session is already released.
+   * @returns an empty result after descendant and agent disposal.
+   */
+  releaseSession(sessionId: string): Promise<Record<string, never>> {
+    if (this.shuttingDown) return Promise.reject(new Error('SDK server is shutting down'))
+    const pending = this.sessionReleases.get(sessionId)
+    if (pending !== undefined) return pending
+    if (this.sessionCreations.has(sessionId) || (this.sessionOperations.get(sessionId) ?? 0) > 0) {
+      return Promise.reject(new Error(`SDK session is busy: ${sessionId}`))
+    }
+    const record = this.sessions.get(sessionId)
+    if (record === undefined) return Promise.resolve({})
+    const agent = record.handle.agent
+    const subagents = this.ctx.get('subagents')
+    if (agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.length ||
+        (subagents !== undefined && subagents.capacityOf(agent).running > 0)) {
+      return Promise.reject(new Error(`SDK session is busy: ${sessionId}`))
+    }
+    const release = (async () => {
+      try {
+        await subagents?.drainDescendants([agent])
+        await record.handle.dispose()
+        const agents = this.ctx.get('agents')
+        const sessions = this.ctx.get('sessions')
+        if (agents === undefined || sessions === undefined || agents.get(agent.id) !== undefined ||
+            sessions.get(agent.session.id) !== undefined) {
+          throw new Error(`SDK session disposal did not release its registrations: ${sessionId}`)
+        }
+        return {}
+      } finally {
+        // Disposal may fail after detaching both registrations. Keep the error
+        // for this caller but do not retain a dead handle that cannot be retried.
+        const agents = this.ctx.get('agents')
+        const sessions = this.ctx.get('sessions')
+        if (agents !== undefined && sessions !== undefined && agents.get(agent.id) === undefined &&
+            sessions.get(agent.session.id) === undefined && this.sessions.get(sessionId) === record) {
+          this.sessions.delete(sessionId)
+          this.scheduledSessions.delete(sessionId)
+        }
+      }
+    })()
+    this.sessionReleases.set(sessionId, release)
+    void release.then(
+      () => { this.sessionReleases.delete(sessionId) },
+      () => { this.sessionReleases.delete(sessionId) },
+    )
+    return release
+  }
+
+  /**
    * Dispatch one incoming JSON-RPC request to its typed handler. Throws (→ a
    * JSON-RPC error response) on an unknown method.
    * @param method - the JSON-RPC method name.
@@ -645,7 +700,28 @@ export class HarnessSdkJsonRpcServer {
    * @returns the handler's result, to be serialized as the response.
    */
   async handleRequest(method: string, params: Record<string, unknown> | undefined): Promise<unknown> {
+    const sessionId = params?.sessionId
+    if (method.startsWith('session/') && method !== 'session/release' && typeof sessionId === 'string') {
+      if (this.sessionReleases.has(sessionId)) throw new Error(`SDK session is closing: ${sessionId}`)
+      this.sessionOperations.set(sessionId, (this.sessionOperations.get(sessionId) ?? 0) + 1)
+      try {
+        return await this.dispatchRequest(method, params)
+      } finally {
+        const left = (this.sessionOperations.get(sessionId) ?? 1) - 1
+        if (left === 0) this.sessionOperations.delete(sessionId)
+        else this.sessionOperations.set(sessionId, left)
+      }
+    }
+    return this.dispatchRequest(method, params)
+  }
+
+  private async dispatchRequest(method: string, params: Record<string, unknown> | undefined): Promise<unknown> {
     switch (method) {
+      case 'session/release':
+        if (typeof params?.sessionId !== 'string' || params.sessionId.length === 0 || Object.keys(params).some(key => key !== 'sessionId')) {
+          throw new TypeError('session/release requires a non-empty sessionId')
+        }
+        return this.releaseSession(params.sessionId)
       case 'initialize':
         return this.initialize(params as unknown as InitializeParams)
       case 'session/prompt':
@@ -705,6 +781,7 @@ export class HarnessSdkJsonRpcServer {
 
   private async getOrCreateSession(sessionId: string): Promise<SessionRecord> {
     if (this.shuttingDown) throw new Error('SDK server is shutting down')
+    if (this.sessionReleases.has(sessionId)) throw new Error(`SDK session is closing: ${sessionId}`)
     this.scheduledSessions.delete(sessionId)
     const existing = this.sessions.get(sessionId)
     if (existing) return existing
