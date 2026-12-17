@@ -121,6 +121,16 @@ export class DeepSeekHarness implements AsyncDisposable {
   }
 
   /**
+   * Release an idle session from the runtime without deleting persisted history.
+   * @param sessionId - the owned session to release.
+   * @returns after the session's agent is disposed.
+   */
+  async releaseSession(sessionId: string): Promise<void> {
+    await this.start()
+    await this.client.request('session/release', { sessionId })
+  }
+
+  /**
    * Run text or content blocks on a fresh or named Session through native input routing.
    * @param input - prompt or command text, optionally accompanied by image content blocks.
    * @param options - optional Session identity, prompt time zone, and notification observer.

@@ -19,12 +19,14 @@ import { admitEncodedImages, type EncodedImageAttachment, type ImageAttachmentRe
 import { createUserMessage, type ReasoningEffortId, type ContentBlock, type LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
-import type {} from '@deepseek-ai/dsh-working-directory'
+import { WorkingDirectoryError } from '@deepseek-ai/dsh-working-directory'
+import type { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 
 import type {} from '@deepseek-ai/dsh-schedule'
 import type {} from '@deepseek-ai/dsh-mcp-manager'
+import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
 import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
 import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
@@ -149,6 +151,8 @@ export class HarnessSdkJsonRpcServer {
   private authFiber: { dispose(): Promise<void> } | undefined
   private readonly sessions = new Map<string, SessionRecord>()
   private readonly sessionCreations = new Map<string, Promise<SessionRecord>>()
+  private readonly sessionReleases = new Map<string, Promise<Record<string, never>>>()
+  private readonly sessionOperations = new Map<string, number>()
   private readonly commandTasks = new Set<Promise<CommandExecution | undefined>>()
   private readonly queryInvocation = new AsyncLocalStorage<QueryActivity>()
   private readonly queryActivities = new Set<QueryActivity>()
@@ -202,6 +206,7 @@ export class HarnessSdkJsonRpcServer {
       // Startup delivery must wait for the SDK model route and output limit.
       await this.initialization.promise
       if (this.shuttingDown) throw new Error('SDK server is shutting down')
+      if (this.sessionReleases.has(sessionId)) throw new Error('SDK session is closing')
       const existing = this.sessions.get(sessionId)
       const pending = this.sessionCreations.get(sessionId)
       if (existing !== undefined) {
@@ -544,7 +549,7 @@ export class HarnessSdkJsonRpcServer {
    */
   async getWorkingDirectory(params: SessionWorkingDirectoryParams): Promise<SessionWorkingDirectoryResult> {
     const agent = await this.workingDirectoryAgent(params.sessionId)
-    return { cwd: await this.ctx.workingDirectory.ensure(agent) }
+    return { cwd: await this.workingDirectory().ensure(agent) }
   }
 
   /**
@@ -554,7 +559,23 @@ export class HarnessSdkJsonRpcServer {
    */
   async setWorkingDirectory(params: SessionWorkingDirectorySetParams): Promise<SessionWorkingDirectoryResult> {
     const agent = await this.workingDirectoryAgent(params.sessionId)
-    return { cwd: await this.ctx.workingDirectory.set(agent, params.path) }
+    return { cwd: await this.workingDirectory().set(agent, params.path) }
+  }
+
+  /**
+   * Read the Session directory service for one call, so its reload leaves this server and its handshake mounted.
+   * @returns the service the composition currently provides.
+   * @throws WorkingDirectoryError `WORKING_DIRECTORY_UNAVAILABLE` while no provider is mounted.
+   */
+  private workingDirectory(): WorkingDirectoryService {
+    const service = this.ctx.get('workingDirectory')
+    if (service === undefined) {
+      throw new WorkingDirectoryError(
+        'working-directory: the service is not mounted; retry after it reloads, or add the working-directory plugin to the profile',
+        'WORKING_DIRECTORY_UNAVAILABLE',
+      )
+    }
+    return service
   }
 
   private async workingDirectoryAgent(sessionId: string): Promise<Agent> {
@@ -580,6 +601,7 @@ export class HarnessSdkJsonRpcServer {
     this.lifetime.abort(new Error('SDK server is shutting down'))
     this.userQuestions.close()
     this.initialization.resolve()
+    await Promise.allSettled([...this.sessionReleases.values()])
     const pendingCreations = [...this.sessionCreations.values()]
     await Promise.allSettled(pendingCreations)
     await Promise.allSettled([...this.commandTasks])
@@ -620,6 +642,57 @@ export class HarnessSdkJsonRpcServer {
   }
 
   /**
+   * Release one idle SDK-owned session without deleting its durable history.
+   * @param sessionId - the session to release; an unknown session is already released.
+   * @returns an empty result after descendant and agent disposal.
+   */
+  releaseSession(sessionId: string): Promise<Record<string, never>> {
+    if (this.shuttingDown) return Promise.reject(new Error('SDK server is shutting down'))
+    const pending = this.sessionReleases.get(sessionId)
+    if (pending !== undefined) return pending
+    if (this.sessionCreations.has(sessionId) || (this.sessionOperations.get(sessionId) ?? 0) > 0) {
+      return Promise.reject(new Error(`SDK session is busy: ${sessionId}`))
+    }
+    const record = this.sessions.get(sessionId)
+    if (record === undefined) return Promise.resolve({})
+    const agent = record.handle.agent
+    const subagents = this.ctx.get('subagents')
+    if (agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.length ||
+        (subagents !== undefined && subagents.capacityOf(agent).running > 0)) {
+      return Promise.reject(new Error(`SDK session is busy: ${sessionId}`))
+    }
+    const release = (async () => {
+      try {
+        await subagents?.drainDescendants([agent])
+        await record.handle.dispose()
+        const agents = this.ctx.get('agents')
+        const sessions = this.ctx.get('sessions')
+        if (agents === undefined || sessions === undefined || agents.get(agent.id) !== undefined ||
+            sessions.get(agent.session.id) !== undefined) {
+          throw new Error(`SDK session disposal did not release its registrations: ${sessionId}`)
+        }
+        return {}
+      } finally {
+        // Disposal may fail after detaching both registrations. Keep the error
+        // for this caller but do not retain a dead handle that cannot be retried.
+        const agents = this.ctx.get('agents')
+        const sessions = this.ctx.get('sessions')
+        if (agents !== undefined && sessions !== undefined && agents.get(agent.id) === undefined &&
+            sessions.get(agent.session.id) === undefined && this.sessions.get(sessionId) === record) {
+          this.sessions.delete(sessionId)
+          this.scheduledSessions.delete(sessionId)
+        }
+      }
+    })()
+    this.sessionReleases.set(sessionId, release)
+    void release.then(
+      () => { this.sessionReleases.delete(sessionId) },
+      () => { this.sessionReleases.delete(sessionId) },
+    )
+    return release
+  }
+
+  /**
    * Dispatch one incoming JSON-RPC request to its typed handler. Throws (→ a
    * JSON-RPC error response) on an unknown method.
    * @param method - the JSON-RPC method name.
@@ -627,7 +700,28 @@ export class HarnessSdkJsonRpcServer {
    * @returns the handler's result, to be serialized as the response.
    */
   async handleRequest(method: string, params: Record<string, unknown> | undefined): Promise<unknown> {
+    const sessionId = params?.sessionId
+    if (method.startsWith('session/') && method !== 'session/release' && typeof sessionId === 'string') {
+      if (this.sessionReleases.has(sessionId)) throw new Error(`SDK session is closing: ${sessionId}`)
+      this.sessionOperations.set(sessionId, (this.sessionOperations.get(sessionId) ?? 0) + 1)
+      try {
+        return await this.dispatchRequest(method, params)
+      } finally {
+        const left = (this.sessionOperations.get(sessionId) ?? 1) - 1
+        if (left === 0) this.sessionOperations.delete(sessionId)
+        else this.sessionOperations.set(sessionId, left)
+      }
+    }
+    return this.dispatchRequest(method, params)
+  }
+
+  private async dispatchRequest(method: string, params: Record<string, unknown> | undefined): Promise<unknown> {
     switch (method) {
+      case 'session/release':
+        if (typeof params?.sessionId !== 'string' || params.sessionId.length === 0 || Object.keys(params).some(key => key !== 'sessionId')) {
+          throw new TypeError('session/release requires a non-empty sessionId')
+        }
+        return this.releaseSession(params.sessionId)
       case 'initialize':
         return this.initialize(params as unknown as InitializeParams)
       case 'session/prompt':
@@ -687,6 +781,7 @@ export class HarnessSdkJsonRpcServer {
 
   private async getOrCreateSession(sessionId: string): Promise<SessionRecord> {
     if (this.shuttingDown) throw new Error('SDK server is shutting down')
+    if (this.sessionReleases.has(sessionId)) throw new Error(`SDK session is closing: ${sessionId}`)
     this.scheduledSessions.delete(sessionId)
     const existing = this.sessions.get(sessionId)
     if (existing) return existing
@@ -714,10 +809,10 @@ export class HarnessSdkJsonRpcServer {
     if (resume && (await this.ctx.get('sessionPersistence')?.stat(brandString<SessionId>(sessionId)))?.header.origin === 'subagent') {
       throw new Error(`subagent session "${sessionId}" cannot be resumed directly; resume its root session instead`)
     }
-    // No preset composition: this server's compositions keep the model-facing
-    // rows in the host plane, so this agent reads them from the global layer. A
-    // deployment that configures a roster has to join one here first
-    // (@deepseek-ai/dsh-agent-preset-registry README, "Composing a child agent").
+    // A profile without the preset registry keeps the model-facing rows in the
+    // host plane, and this Agent reads them from the global layer.
+    const presets = this.ctx.get('agentPresets')
+    const createdPreset = presets === undefined || resume ? undefined : (await presets.resolve()).id
     const agentOptions = {
       provider: this.provider,
       model: this.model,
@@ -727,11 +822,14 @@ export class HarnessSdkJsonRpcServer {
     // The header records the canonical spelling of the configured directory; see SessionHeader.cwd.
     const fs = this.ctx.get('fs')
     const cwd = fs === undefined ? this.cwd : fs.processPath(await fs.resolve(this.cwd))
+    const meta = createdPreset === undefined ? { cwd } : { cwd, agentPreset: createdPreset }
     const handle = await (resume ? this.ctx.agents.resume({
       resumeSessionId: brandString<SessionId>(sessionId),
       agentOptions,
       // The initialized route replaces the restored Session's model selection.
-      setup: (_agentCtx, agent) => {
+      setup: async (agentCtx, agent) => {
+        // A Session that records no preset joins the registry default.
+        await presets?.mount(agentCtx, presets.presetForSession(agent.session) ?? undefined)
         if (permissionMode !== undefined && permissions !== undefined) {
           permissions.set(agent.session, permissionMode)
         }
@@ -746,8 +844,9 @@ export class HarnessSdkJsonRpcServer {
       },
     }) : this.ctx.agents.create({
       sessionId: brandString<SessionId>(sessionId),
-      meta: { cwd },
+      meta,
       agentOptions,
+      setup: async (agentCtx) => { await presets?.mount(agentCtx, createdPreset) },
     }))
     const rec: SessionRecord = { handle, failure: undefined, disposal: undefined }
     this.sessions.set(sessionId, rec)
